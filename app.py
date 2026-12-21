@@ -95,7 +95,7 @@ def _norm(s):
     s = str(s).strip().replace("İ", "i").replace("I", "i").lower()
     for a, b in zip("ıüşöçğâî", "iusocgai"):
         s = s.replace(a, b)
-    return s
+    return re.sub(r"\s+", " ", s)
 
 
 def _evet(v):
@@ -283,9 +283,48 @@ def db_hazirla():
                 dz_kullan INTEGER, kayit TEXT);
             CREATE TABLE IF NOT EXISTS uretim_gercek (
                 tarih TEXT PRIMARY KEY, uretilen REAL, fire REAL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS haric_urunler (
+                cesit_norm TEXT PRIMARY KEY, cesit_ad TEXT, aktif INTEGER DEFAULT 1, guncelleme TEXT);
         """)
+        if con.execute("SELECT COUNT(*) FROM haric_urunler").fetchone()[0] == 0:
+            now_iso = dt.datetime.now().isoformat(timespec="seconds")
+            con.executemany(
+                "INSERT OR IGNORE INTO haric_urunler (cesit_norm, cesit_ad, aktif, guncelleme) VALUES (?,?,1,?)",
+                [(_norm(u), str(u).strip(), now_iso) for u in VARSAYILAN_HARIC],
+            )
         con.commit()
         _eski_csv_goc(con)
+    finally:
+        con.close()
+
+
+def haric_urun_oku():
+    con = _baglan()
+    try:
+        rows = con.execute(
+            "SELECT cesit_norm, cesit_ad, aktif FROM haric_urunler ORDER BY cesit_ad"
+        ).fetchall()
+    finally:
+        con.close()
+    return {r[0]: {"ad": r[1], "aktif": bool(r[2])} for r in rows}
+
+
+def haric_urun_kaydet(aktif_norm_seti, tum_adlar_map):
+    now_iso = dt.datetime.now().isoformat(timespec="seconds")
+    con = _baglan()
+    try:
+        con.execute("DELETE FROM haric_urunler")
+        kayitlar = []
+        for norm_ad in sorted(aktif_norm_seti):
+            if not norm_ad:
+                continue
+            ad = tum_adlar_map.get(norm_ad, norm_ad.upper())
+            kayitlar.append((norm_ad, ad, 1, now_iso))
+        con.executemany(
+            "INSERT INTO haric_urunler (cesit_norm, cesit_ad, aktif, guncelleme) VALUES (?,?,?,?)",
+            kayitlar,
+        )
+        con.commit()
     finally:
         con.close()
 
@@ -1325,13 +1364,79 @@ def uygulama():
         st.success(mesaj)
     uyari_kutu = st.container()
 
+    gecmis_df, gecmis_log = gecmis_veri_oku()
+
+    ad, ham = kaynak_bul(GUNLUK_DOSYALAR, ("2026", "satis", "pasta"))
+    gunluk_2026, detay_2026, orijinal_urun_sirasi = _bos_gunluk(), _bos_detay(), []
+    if ad is not None:
+        try:
+            gunluk_2026, detay_2026, orijinal_urun_sirasi = matris_isle(tablo_oku(ad, ham))
+        except Exception as e:
+            st.error(f"'{ad}' okunamadı: {e}")
+
+    detay_db = detay_oku()
+    meta_db = meta_oku()
+    if not detay_db.empty and not detay_2026.empty:
+        detay_2026 = detay_2026[~detay_2026["Tarih"].isin(detay_db["Tarih"].unique())]
+    detay_parcalar = [x for x in (detay_2026, detay_db) if not x.empty]
+    detay_tum = pd.concat(detay_parcalar, ignore_index=True) if detay_parcalar else _bos_detay()
+    for c in detay_db["Cesit"].unique():
+        if c not in orijinal_urun_sirasi:
+            orijinal_urun_sirasi.append(c)
+
+    # DB'deki kalıcı hariç tutulan ürünleri oku ve tüm bilinen ürünlerle birleştir
+    haric_db = haric_urun_oku()
+    tum_adlar_map = {_norm(u): u for u in orijinal_urun_sirasi}
+    for norm_k, info in haric_db.items():
+        tum_adlar_map.setdefault(norm_k, info["ad"])
+        if info["ad"] not in orijinal_urun_sirasi:
+            orijinal_urun_sirasi.append(info["ad"])
+
     with st.sidebar:
         st.header("⚙️ Ayarlar & Veri")
         st.info("📍 Konum: **İstanbul** (sabit)")
 
-        st.markdown("### 🚫 Üretimden kalkan ürünler")
-        haric_metin = st.text_area("Her satıra bir ürün adı", value="\n".join(VARSAYILAN_HARIC), height=70)
-        haric_liste = [x.strip() for x in haric_metin.splitlines() if x.strip()]
+        st.markdown("### 🚫 Üretimden kalkan ürünler (kalıcı)")
+        st.caption("İşaretlenen ürünler sonraki gün sipariş tahmininde ve dağıtımda otomatik hariç tutulur.")
+
+        yeni_haric_giris = st.text_input(
+            "Listede olmayan yeni ürün ekle",
+            placeholder="Örn: Baton Çikolata",
+            key="yeni_haric_input",
+        )
+        if st.button("➕ Ürün ekle ve işaretle", key="btn_yeni_haric"):
+            yeni_ad = (yeni_haric_giris or "").strip()
+            if yeni_ad:
+                yeni_norm = _norm(yeni_ad)
+                tum_adlar_map[yeni_norm] = yeni_ad
+                guncel_set = {k for k, v in haric_db.items() if v["aktif"]} | {yeni_norm}
+                haric_urun_kaydet(guncel_set, tum_adlar_map)
+                st.session_state["_mesaj"] = f"'{yeni_ad}' üretimden kalkanlar listesine eklendi."
+                st.rerun()
+
+        haric_secim_map = {}
+        with st.expander(f"Ürün listesi ({len(orijinal_urun_sirasi)} çeşit)", expanded=True):
+            arama = st.text_input("Ürün ara", placeholder="Filtrele...", key="haric_arama")
+            filtrelenen = [
+                u for u in orijinal_urun_sirasi
+                if not arama.strip() or _norm(arama) in _norm(u)
+            ]
+            for u in filtrelenen:
+                nk = _norm(u)
+                varsayilan_tik = haric_db.get(nk, {}).get("aktif", False)
+                haric_secim_map[nk] = st.checkbox(u, value=varsayilan_tik, key=f"chk_haric_{nk}")
+
+        if st.button("💾 Kalkan ürünleri kalıcı kaydet", key="btn_kaydet_haric"):
+            # Arama filtresi aktifken görünmeyen mevcut kayıtları koru
+            gorunen_set = set(haric_secim_map.keys())
+            onceki_aktif = {k for k, v in haric_db.items() if v["aktif"]} - gorunen_set
+            yeni_aktif = onceki_aktif | {k for k, v in haric_secim_map.items() if v}
+            haric_urun_kaydet(yeni_aktif, tum_adlar_map)
+            st.session_state["_mesaj"] = f"Üretimden kalkan {len(yeni_aktif)} ürün veritabanına kaydedildi."
+            st.rerun()
+
+        # Aktif hariç listesi (arama filtresinden bağımsız olarak DB'den beslenir)
+        haric_liste = [info["ad"] for info in haric_db.values() if info["aktif"]]
 
         st.markdown("---")
         hava_kullan = st.checkbox("Hava durumunu modele kat", value=True)
@@ -1354,26 +1459,6 @@ def uygulama():
             seviye = SEVIYELER[seviye_ad]
         esik = st.slider("Sapma uyarı eşiği (%)", 10, 60, 25)
 
-    gecmis_df, gecmis_log = gecmis_veri_oku()
-
-    ad, ham = kaynak_bul(GUNLUK_DOSYALAR, ("2026", "satis", "pasta"))
-    gunluk_2026, detay_2026, orijinal_urun_sirasi = _bos_gunluk(), _bos_detay(), []
-    if ad is not None:
-        try:
-            gunluk_2026, detay_2026, orijinal_urun_sirasi = matris_isle(tablo_oku(ad, ham))
-        except Exception as e:
-            st.error(f"'{ad}' okunamadı: {e}")
-
-    detay_db = detay_oku()
-    meta_db = meta_oku()
-    if not detay_db.empty and not detay_2026.empty:
-        detay_2026 = detay_2026[~detay_2026["Tarih"].isin(detay_db["Tarih"].unique())]
-    detay_parcalar = [x for x in (detay_2026, detay_db) if not x.empty]
-    detay_tum = pd.concat(detay_parcalar, ignore_index=True) if detay_parcalar else _bos_detay()
-    for c in detay_db["Cesit"].unique():
-        if c not in orijinal_urun_sirasi:
-            orijinal_urun_sirasi.append(c)
-
     ek_gunluk = eklenen_gunluk_oku(detay_db, meta_db)
     parcalar = [df for df in (gecmis_df, gunluk_2026, ek_gunluk) if df is not None and not df.empty]
     if parcalar:
@@ -1381,9 +1466,7 @@ def uygulama():
         veri["Tarih"] = _dt64(veri["Tarih"])
         veri["Adet"] = pd.to_numeric(veri["Adet"], errors="coerce")
         veri = veri.dropna(subset=["Tarih", "Adet"])
-        
         veri = veri[veri["Adet"] >= 10]
-        
         veri["Bitti"] = veri["Bitti"].map(lambda x: bool(x) if pd.notna(x) else False)
         veri["Not"] = veri["Not"].fillna("").astype(str)
         veri = veri.drop_duplicates("Tarih", keep="last").sort_values("Tarih").reset_index(drop=True)
@@ -1520,31 +1603,17 @@ def uygulama():
     olay_tablo = olay_etkileri(veri, cfg["kum"])
 
     bugun_ts = pd.Timestamp(BUGUN)
-    
-    # --- YENİ: Excel'den gelen geçmiş tarihler için otomatik eksik log tamamlayıcı ---
-    # Eğer Excel'de geçmiş günler için satışlar var ama tahmin_log tablosunda kaydı yoksa,
-    # sistem geçmişe dönük o günkü tahmini simule edip log_yaz ile işler ki geriye dönük takip tablosu dolabilsin.
-    for dt_val in veri["Tarih"]:
-        if dt_val < bugun_ts:
-            # Kontrol et, bu tarih için log var mı?
-            # Performans için hızlıca sql sorgusu atabiliriz veya log_oku() kullanabiliriz
-            pass
-            
-    # Hızlı otomatik log doldurma döngüsü (Excel verisindeki geçmiş son 30 gün için)
     existing_logs = sql_oku("SELECT hedef FROM tahmin_log")["hedef"].tolist()
     existing_set = set(existing_logs)
     for dt_row in veri[veri["Tarih"] < bugun_ts]["Tarih"].tail(30):
         iso_str = dt_row.date().isoformat()
         if iso_str not in existing_set:
-            # Geçmiş tarih için o anki model ile tahmini hesaplayıp loglayalım
             try:
                 p_gecmis = planla(dt_row)
                 log_yaz(dt_row, p_gecmis["beklenen"], p_gecmis["uretim"], p_gecmis["baz"], yontem)
             except Exception:
                 pass
-    # ------------------------------------------------------------------------------
 
-    # Önümüzdeki 7 günün tahminini otomatik kaydet
     yaklasan = [planla(bugun_ts + pd.Timedelta(days=i)) for i in range(1, 8)]
     for p in yaklasan:
         if p["tarih"] not in veri_tarihleri:
@@ -1760,7 +1829,7 @@ def uygulama():
             st.markdown("---")
             st.markdown("### ⏪ Geçmiş Son 1 Haftanın Tahminleri ve Tutma Olasılıkları")
             st.caption("Geçmiş son 7 güne ait yapılan tahminlerin gerçekleşen değerler ile kıyaslanması ve başarı/tutma olasılıkları.")
-            
+
             gecmis_bir_hafta = takip_df[takip_df["Gerçekleşen"].notna()].tail(7).copy()
             if gecmis_bir_hafta.empty:
                 st.info("Son 1 hafta için gerçekleşen sonucu olan kayıt bulunmuyor.")
@@ -1771,11 +1840,9 @@ def uygulama():
                     "Gerçekleşen Satış": gecmis_bir_hafta["Gerçekleşen"].round(0).astype(int),
                     "Mutlak Hata (%)": (gecmis_bir_hafta["Sapma (%)"].abs()).round(1)
                 })
-                # Tutma Olasılığı: 100 - Mutlak Hata (%) (0 ile 100 arasında sınırlandırılır)
                 gecmis_tablo["Tutma Olasılığı (%)"] = (100 - gecmis_tablo["Mutlak Hata (%)"]).clip(lower=0, upper=100)
                 gecmis_tablo["Mutlak Hata (%)"] = gecmis_tablo["Mutlak Hata (%)"].map(lambda x: f"%{x:.1f}")
                 gecmis_tablo["Tutma Olasılığı (%)"] = gecmis_tablo["Tutma Olasılığı (%)"].map(lambda x: f"%{x:.1f}")
-                
                 _df(gecmis_tablo.iloc[::-1], hide_index=True)
 
     with tab4:
@@ -1884,51 +1951,41 @@ def uygulama():
         else:
             d_analiz = detay_tum.copy()
             d_analiz["Ay"] = d_analiz["Tarih"].dt.month
-            
-            haric_norm = {_norm(x) for x in haric_liste}
             aktif_detay = d_analiz[~d_analiz["Cesit"].map(_norm).isin(haric_norm)]
-            
+
             if aktif_detay.empty:
                 st.warning("Aktif ürün verisi bulunamadı.")
             else:
                 gunluk_ort = aktif_detay.groupby("Cesit")["Adet"].mean().rename("Günlük Ort. Adet")
                 toplam_satis = aktif_detay.groupby("Cesit")["Adet"].sum().rename("Toplam Satış")
-                
-                # Çeşit bazlı hata testinden tutma olasılığı hesaplama
                 uh_test = urun_hata_testi(detay_tum, tuple(haric_liste), pencere)
-                
+
                 analiz_tablosu = pd.DataFrame({"Toplam Satış": toplam_satis, "Günlük Ort. Adet": gunluk_ort})
-                
                 if not uh_test.empty:
                     uh_test_indexed = uh_test.set_index("Ürün")
                     analiz_tablosu["Hata (WAPE) %"] = uh_test_indexed["Hata (WAPE) %"]
-                    # Tutma olasılığı: 100 - WAPE %
                     analiz_tablosu["Tahmin Tutma Olasılığı (%)"] = (100 - analiz_tablosu["Hata (WAPE) %"]).clip(lower=0).round(1)
                 else:
                     analiz_tablosu["Hata (WAPE) %"] = np.nan
                     analiz_tablosu["Tahmin Tutma Olasılığı (%)"] = 90.0
-                
+
                 analiz_tablosu = analiz_tablosu.sort_values("Günlük Ort. Adet", ascending=False).reset_index().rename(columns={"Cesit": "Ürün Çeşidi"})
-                
+
                 st.markdown("#### 📊 Çeşit Bazlı Performans ve Tutma Olasılıkları")
                 st.caption("Tahmin Tutma Olasılığı (%), ürünün son dönemdeki sipariş tutarlılığı ve dağılım başarısına göre dinamik hesaplanır.")
-                
                 _df(analiz_tablosu.round(1), hide_index=True)
-                
+
                 st.markdown("---")
                 st.markdown("#### 📅 Çeşit Bazlı Aylık Ortalama ve Trend Analizi")
-                
                 secilen_urun = st.selectbox("İncelemek istediğiniz ürün çeşidini seçin:", options=aktif_detay["Cesit"].unique())
                 if secilen_urun:
                     u_df = aktif_detay[aktif_detay["Cesit"] == secilen_urun]
-                    
                     uc1, uc2 = st.columns(2)
                     with uc1:
                         st.markdown(f"**{secilen_urun} - Aylık Satış Ortalamaları**")
                         aylik_ort = u_df.groupby("Ay")["Adet"].mean().reset_index()
-                        aylik_ort["Ay Adı"] = aylik_ort["Ay"].map(lambda m: AY_TR[int(m)-1] if 1 <= m <= 12 else str(m))
+                        aylik_ort["Ay Adı"] = aylik_ort["Ay"].map(lambda m: AY_TR[int(m) - 1] if 1 <= m <= 12 else str(m))
                         _df(aylik_ort[["Ay Adı", "Adet"]].rename(columns={"Adet": "Ortalama Adet"}).round(1), hide_index=True)
-                        
                     with uc2:
                         st.markdown(f"**{secilen_urun} - Son Günlerdeki Satış Seyri**")
                         son_trend = u_df.sort_values("Tarih").tail(14)[["Tarih", "Adet"]].copy()
